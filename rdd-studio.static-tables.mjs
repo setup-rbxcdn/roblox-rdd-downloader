@@ -113,7 +113,7 @@ export const binaryTypes = {
     },
   },
   // Served from /webclient/<version>-RobloxWebClient/, file list comes from
-  // WebClient.metadata.json.
+  // WebClient.fsindex.txt (or legacy WebClient.metadata.json).
   WebClientApp: {
     platform: "web",
     blobDirs: { wasm32: "/webclient/" },

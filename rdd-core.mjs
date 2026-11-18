@@ -70,7 +70,7 @@ Options:
 Windows types are downloaded and extracted package-by-package (manifest
 assembly). Mac types are downloaded as a single pre-built zip, matching
 how rdd itself handles them — there's no manifest to assemble for Mac.
-WebClientApp is downloaded file-by-file from the list in WebClient.metadata.json.
+WebClientApp is downloaded file-by-file from WebClient.fsindex.txt (or WebClient.metadata.json on older builds).
 `;
 
 /** Normalize a version string the way rdd does: lowercase, "version-" prefixed. */
@@ -321,11 +321,51 @@ export async function downloadMac({ args, binaryTypeConfig }) {
   );
 }
 
-// ---- Web: WebClient.metadata.json file list, files fetched individually ----
+// ---- Web: WebClient.fsindex.txt (or legacy WebClient.metadata.json) file list ----
 
 const WEB_ROOT_FILES = ["WasmPlayer.js", "WebClient.js", "WebClient.wasm"];
 const WEB_OPTIONAL_FILES = ["audio-processor-fast.js", "WebFlags.json"];
 const WEB_CONCURRENCY = 16;
+
+export function parseFsIndex(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const header = "rbxfsindex 1\n";
+  if (buf.subarray(0, header.length).toString("utf8") !== header) {
+    throw new Error("WebClient.fsindex.txt: unsupported header");
+  }
+
+  const entries = [];
+  let prev = Buffer.alloc(0);
+  let pos = header.length;
+
+  while (pos < buf.length) {
+    const t1 = buf.indexOf(9, pos);
+    const t2 = t1 >= 0 ? buf.indexOf(9, t1 + 1) : -1;
+    const nl = t2 >= 0 ? buf.indexOf(10, t2 + 1) : -1;
+    if (t1 < 0 || t2 < 0 || nl < 0) {
+      throw new Error("WebClient.fsindex.txt: truncated line");
+    }
+
+    const prefixStr = buf.subarray(pos, t1).toString("utf8");
+    const suffix = buf.subarray(t1 + 1, t2);
+    const sizeStr = buf.subarray(t2 + 1, nl).toString("utf8");
+    if (!/^[0-9]+$/.test(prefixStr) || !/^[0-9]+$/.test(sizeStr) || suffix.includes(10)) {
+      throw new Error("WebClient.fsindex.txt: malformed line");
+    }
+
+    const prefixLen = Number(prefixStr);
+    if (prefixLen > prev.length) {
+      throw new Error("WebClient.fsindex.txt: malformed line");
+    }
+
+    const full = Buffer.concat([prev.subarray(0, prefixLen), suffix]);
+    entries.push({ path: full.toString("utf8"), size: Number(sizeStr) });
+    prev = full;
+    pos = nl + 1;
+  }
+
+  return entries;
+}
 
 export async function downloadWeb({ args, binaryTypeConfig }) {
   const outDir = path.resolve(args.out);
@@ -345,9 +385,21 @@ export async function downloadWeb({ args, binaryTypeConfig }) {
   });
   const base = `${versionPath}RobloxWebClient`;
 
-  console.log("Fetching WebClient.metadata.json...");
-  const metadataText = await fetchText(`${base}/WebClient.metadata.json`);
-  const metadata = JSON.parse(metadataText);
+  let indexFileName = "WebClient.fsindex.txt";
+  let indexRaw;
+  let metadata;
+
+  console.log("Fetching WebClient.fsindex.txt...");
+  try {
+    indexRaw = await fetchBuffer(`${base}/WebClient.fsindex.txt`);
+    metadata = parseFsIndex(indexRaw);
+  } catch (err) {
+    console.warn(`  WebClient.fsindex.txt failed (${err.message}), trying WebClient.metadata.json...`);
+    indexFileName = "WebClient.metadata.json";
+    const metadataText = await fetchText(`${base}/WebClient.metadata.json`);
+    indexRaw = metadataText;
+    metadata = JSON.parse(metadataText);
+  }
   console.log(`  ${metadata.length} files listed`);
 
   const jobs = [
@@ -356,7 +408,7 @@ export async function downloadWeb({ args, binaryTypeConfig }) {
     ...metadata.map((f) => ({ rel: f.path, optional: true })),
   ];
 
-  await writeFile(path.join(outDir, "WebClient.metadata.json"), metadataText);
+  await writeFile(path.join(outDir, indexFileName), indexRaw);
 
   let done = 0;
   const failed = [];
