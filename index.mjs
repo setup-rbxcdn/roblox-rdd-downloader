@@ -24,9 +24,7 @@ import {
   fetchBuffer,
   CDN_HOSTS,
   S3_FALLBACK_HOST,
-  HOST_PATH,
   CLIENTSETTINGS_HOSTS,
-  CLIENTSETTINGS_HOST,
 } from "./rdd-core.mjs";
 import {
   extractRoots as STATIC_EXTRACT_ROOTS,
@@ -170,7 +168,5 @@ export {
   STATIC_BINARY_TYPES as binaryTypes,
   CDN_HOSTS,
   S3_FALLBACK_HOST,
-  HOST_PATH,
   CLIENTSETTINGS_HOSTS,
-  CLIENTSETTINGS_HOST,
 };

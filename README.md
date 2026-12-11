@@ -109,7 +109,7 @@ in `try/catch`, or use inside larger tools/servers.
 Lower-level pieces are also exported for advanced use: `buildVersionPath`,
 `getPackageManifest`, `downloadWindows`, `downloadMac`, `downloadWeb`, `normalizeVersion`,
 `fetchLiveTables`, plus the raw `extractRoots` / `binaryTypes` tables and
-the `HOST_PATH` / `CLIENTSETTINGS_HOST` constants.
+the `CDN_HOSTS` / `S3_FALLBACK_HOST` / `CLIENTSETTINGS_HOSTS` constants.
 
 ## Files
 

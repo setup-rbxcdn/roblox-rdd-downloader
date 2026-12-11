@@ -32,12 +32,10 @@ export const CDN_HOSTS = [
   "https://setup-ak.rbxcdn.com",
 ];
 export const S3_FALLBACK_HOST = "https://s3.amazonaws.com/setup.roblox.com";
-export const HOST_PATH = CDN_HOSTS[0];
 export const CLIENTSETTINGS_HOSTS = [
   "https://clientsettingscdn.roblox.com",
   "https://clientsettings.roblox.com",
 ];
-export const CLIENTSETTINGS_HOST = CLIENTSETTINGS_HOSTS[0];
 
 const DEFAULT_TEXT_TIMEOUT_MS = 20_000;
 const DEFAULT_BINARY_TIMEOUT_MS = 120_000;
@@ -254,12 +252,12 @@ export function buildVersionPath({
   binaryTypeConfig,
   arch,
   version,
-  hostPath = HOST_PATH,
+  hostPath = CDN_HOSTS[0],
 }) {
   const channelNorm = normalizeChannel(channel);
   const channelPrefix =
     channelNorm === "LIVE" ? "" : `/channel/${channelNorm}`;
-  const cleanHost = String(hostPath || HOST_PATH).replace(/\/+$/, "");
+  const cleanHost = String(hostPath || CDN_HOSTS[0]).replace(/\/+$/, "");
   const channelPath = `${cleanHost}${channelPrefix}`;
 
   const resolvedArch =
@@ -354,7 +352,7 @@ export async function getPackageManifest(
     });
   } catch (err) {
     // Same "just try channel/common" fallback rdd's browser code does.
-    const hostBase = hosts?.length ? normalizeHosts(hosts)[0] : HOST_PATH;
+    const hostBase = hosts?.length ? normalizeHosts(hosts)[0] : CDN_HOSTS[0];
     const fallback = buildVersionPath({
       channel: "common",
       binaryTypeConfig,

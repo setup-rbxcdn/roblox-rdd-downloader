@@ -9,9 +9,7 @@ import JSZip from "jszip";
 import {
   CDN_HOSTS,
   S3_FALLBACK_HOST,
-  CLIENTSETTINGS_HOST,
   CLIENTSETTINGS_HOSTS,
-  HOST_PATH,
   buildVersionPath,
   download,
   parsePkgManifest,
@@ -28,9 +26,7 @@ async function makeZipBuffer(files) {
   return zip.generateAsync({ type: "nodebuffer" });
 }
 
-test("backwards-compatible constants and buildVersionPath shape", () => {
-  assert.equal(HOST_PATH, "https://setup.rbxcdn.com");
-  assert.equal(CLIENTSETTINGS_HOST, "https://clientsettingscdn.roblox.com");
+test("CDN_HOSTS, CLIENTSETTINGS_HOSTS, and buildVersionPath shape", () => {
   assert.equal(CDN_HOSTS[0], "https://setup.rbxcdn.com");
   assert.ok(CDN_HOSTS.includes("https://setup-aws.rbxcdn.com"));
   assert.equal(CLIENTSETTINGS_HOSTS[0], "https://clientsettingscdn.roblox.com");
