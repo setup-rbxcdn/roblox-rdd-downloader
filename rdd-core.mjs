@@ -10,25 +10,113 @@
 //   per arch and hands it straight to the user. We do the same: fetch it
 //   and write straight to disk, unmodified.
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import JSZip from "jszip";
 import { binaryTypes as STATIC_BINARY_TYPES } from "./rdd-studio.static-tables.mjs";
 
-export const HOST_PATH = "https://setup.rbxcdn.com";
+const execFileAsync = promisify(execFile);
+const TAR_EXE =
+  process.platform === "win32"
+    ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
+    : null;
+
+export const CDN_HOSTS = [
+  "https://setup.rbxcdn.com",
+  "https://setup-aws.rbxcdn.com",
+  "https://setup-ak.rbxcdn.com",
+];
+export const HOST_PATH = CDN_HOSTS[0];
+export const CLIENTSETTINGS_HOSTS = [
+  "https://clientsettings.roblox.com",
+  "https://clientsettingscdn.roblox.com",
+];
 export const CLIENTSETTINGS_HOST = "https://clientsettingscdn.roblox.com";
 
-export async function fetchText(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status} ${res.statusText}`);
-  return res.text();
+const DEFAULT_TEXT_TIMEOUT_MS = 20_000;
+const DEFAULT_BINARY_TIMEOUT_MS = 120_000;
+const DEFAULT_WINDOWS_CONCURRENCY = 4;
+const DEFAULT_RETRIES = 3;
+
+function normalizeHosts(hosts) {
+  if (!Array.isArray(hosts) || !hosts.length) return CDN_HOSTS;
+  const cleaned = hosts.map((h) => String(h).trim().replace(/\/+$/, "")).filter(Boolean);
+  return cleaned.length ? cleaned : CDN_HOSTS;
 }
 
-export async function fetchBuffer(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status} ${res.statusText}`);
-  return Buffer.from(await res.arrayBuffer());
+function cdnUrlsFor(versionPath, suffix, hosts) {
+  const full = `${versionPath}${suffix}`;
+  try {
+    const parsed = new URL(full);
+    const origin = parsed.origin;
+    const rest = `${parsed.pathname}${parsed.search}`;
+    if (Array.isArray(hosts) && hosts.length) {
+      const normalized = normalizeHosts(hosts);
+      const list = normalized.includes(origin) ? normalized : [origin, ...normalized];
+      return list.map((h) => `${h}${rest}`);
+    }
+    if (CDN_HOSTS.includes(origin)) {
+      return CDN_HOSTS.map((h) => `${h}${rest}`);
+    }
+    return [full];
+  } catch {
+    return [full];
+  }
+}
+
+export async function fetchWithRetry(
+  urlOrUrls,
+  {
+    responseType = "buffer",
+    timeoutMs = DEFAULT_BINARY_TIMEOUT_MS,
+    retries = DEFAULT_RETRIES,
+    startIndex = 0,
+    verify,
+    fetchImpl = fetch,
+  } = {},
+) {
+  const urls = Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls];
+  if (!urls.length) throw new Error("No URLs provided");
+  const attempts = Math.max(1, retries, urls.length);
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const url = urls[(startIndex + attempt) % urls.length];
+    try {
+      const init = timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : undefined;
+      const res = await fetchImpl(url, init);
+      if (!res.ok) throw new Error(`GET ${url} -> ${res.status} ${res.statusText}`);
+      const data =
+        responseType === "text"
+          ? await res.text()
+          : Buffer.from(await res.arrayBuffer());
+      if (verify) await verify(data);
+      return data;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
+}
+
+export async function fetchText(url, options) {
+  return fetchWithRetry(url, {
+    responseType: "text",
+    timeoutMs: DEFAULT_TEXT_TIMEOUT_MS,
+    ...options,
+  });
+}
+
+export async function fetchBuffer(url, options) {
+  return fetchWithRetry(url, {
+    responseType: "buffer",
+    timeoutMs: DEFAULT_BINARY_TIMEOUT_MS,
+    ...options,
+  });
 }
 
 export function parseArgs(argv) {
@@ -44,6 +132,14 @@ export function parseArgs(argv) {
     else if (a === "--out") args.out = argv[++i];
     else if (a === "--binaryType") args.binaryType = argv[++i];
     else if (a === "--arch") args.arch = argv[++i];
+    else if (a === "--concurrency") args.concurrency = Number(argv[++i]);
+    else if (a === "--hosts")
+      args.hosts = String(argv[++i] || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    else if (a === "--no-tar") args.useTar = false;
+    else if (a === "--quiet") args.quiet = true;
     else if (a === "--help" || a === "-h") args.help = true;
   }
   if (!args.out) args.out = `./${args.binaryType}`;
@@ -66,6 +162,10 @@ Options:
                        (accepts with or without the "version-" prefix)
   --arch <arch>       Mac only: "arm64" (default) or "x86-64"
   --out <path>        Output directory (default: ./<binaryType>)
+  --concurrency <n>   Parallel download workers for Windows/Web (default: 4 / 16)
+  --hosts <list>      Comma-separated CDN base URLs for load balancing/failover
+  --no-tar            Disable native tar.exe extraction on Windows (use JSZip)
+  --quiet             Suppress progress logs
 
 Windows types are downloaded and extracted package-by-package (manifest
 assembly). Mac types are downloaded as a single pre-built zip, matching
@@ -80,23 +180,43 @@ export function normalizeVersion(version) {
   return v;
 }
 
-/** Resolve the current version hash for a channel + binary type via clientsettingscdn. */
-export async function resolveVersion(channel, binaryType) {
+/** Resolve the current version hash for a channel + binary type via clientsettings. */
+export async function resolveVersion(
+  channel,
+  binaryType,
+  { fetchImpl = fetch, timeoutMs = DEFAULT_TEXT_TIMEOUT_MS } = {},
+) {
   const channelNorm =
     channel && channel !== "LIVE" ? channel.toLowerCase() : "LIVE";
   const channelSeg = channelNorm !== "LIVE" ? `/channel/${channelNorm}` : "";
-  const primaryUrl = `${CLIENTSETTINGS_HOST}/v2/client-version/${binaryType}/${channelSeg}`;
+  const primaryUrls = CLIENTSETTINGS_HOSTS.map(
+    (host) => `${host}/v2/client-version/${binaryType}${channelSeg}`,
+  );
 
   try {
-    const json = JSON.parse(await fetchText(primaryUrl));
+    const json = JSON.parse(
+      await fetchText(primaryUrls, {
+        fetchImpl,
+        timeoutMs,
+        retries: primaryUrls.length,
+      }),
+    );
     return json.clientVersionUpload;
   } catch (err) {
     if (!channelSeg) throw err;
     console.warn(
       `  channel-specific lookup failed (${err.message}), falling back to common channel...`,
     );
-    const fallbackUrl = `${CLIENTSETTINGS_HOST}/v2/client-version/${binaryType}/channel/common`;
-    const json = JSON.parse(await fetchText(fallbackUrl));
+    const fallbackUrls = CLIENTSETTINGS_HOSTS.map(
+      (host) => `${host}/v2/client-version/${binaryType}/channel/common`,
+    );
+    const json = JSON.parse(
+      await fetchText(fallbackUrls, {
+        fetchImpl,
+        timeoutMs,
+        retries: fallbackUrls.length,
+      }),
+    );
     return json.clientVersionUpload;
   }
 }
@@ -106,11 +226,19 @@ export async function resolveVersion(channel, binaryType) {
  * fetchManifest() does, including the arch -> blobDir lookup and the
  * channel/common fallback baked into resolveVersion above.
  */
-export function buildVersionPath({ channel, binaryTypeConfig, arch, version }) {
+export function buildVersionPath({
+  channel,
+  binaryTypeConfig,
+  arch,
+  version,
+  hostPath = HOST_PATH,
+}) {
   const channelNorm =
     channel && channel !== "LIVE" ? channel.toLowerCase() : "LIVE";
-  const channelPath =
-    channelNorm === "LIVE" ? HOST_PATH : `${HOST_PATH}/channel/${channelNorm}`;
+  const channelPrefix =
+    channelNorm === "LIVE" ? "" : `/channel/${channelNorm}`;
+  const cleanHost = String(hostPath || HOST_PATH).replace(/\/+$/, "");
+  const channelPath = `${cleanHost}${channelPrefix}`;
 
   const resolvedArch =
     arch ||
@@ -120,9 +248,11 @@ export function buildVersionPath({ channel, binaryTypeConfig, arch, version }) {
   if (!blobDir)
     throw new Error(`No blobDir for arch "${resolvedArch}" on this binaryType`);
 
+  const relativePath = `${channelPrefix}${blobDir}${version}-`;
   return {
     channelPath,
     blobDir,
+    relativePath,
     versionPath: `${channelPath}${blobDir}${version}-`,
     resolvedArch,
   };
@@ -130,53 +260,96 @@ export function buildVersionPath({ channel, binaryTypeConfig, arch, version }) {
 
 // ---- Windows: manifest-assembled path ----
 
+export function parsePkgManifest(text) {
+  const rawLines = String(text)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (rawLines[0] !== "v0") {
+    throw new Error(
+      `unknown rbxPkgManifest format version; expected "v0", got "${rawLines[0]}"`,
+    );
+  }
+
+  const packages = [];
+  const packageHashes = {};
+  const entries = [];
+  for (let i = 1; i < rawLines.length; ) {
+    const name = rawLines[i];
+    const maybeMd5 = rawLines[i + 1];
+    const maybePacked = rawLines[i + 2];
+    const maybeSize = rawLines[i + 3];
+    if (
+      maybeMd5 &&
+      /^[a-f0-9]{32}$/i.test(maybeMd5) &&
+      /^\d+$/.test(maybePacked || "") &&
+      /^\d+$/.test(maybeSize || "")
+    ) {
+      const md5 = maybeMd5.toLowerCase();
+      entries.push({
+        name,
+        md5,
+        packedSize: Number(maybePacked),
+        size: Number(maybeSize),
+      });
+      if (name.endsWith(".zip")) {
+        packages.push(name);
+        packageHashes[name] = md5;
+      }
+      i += 4;
+    } else {
+      if (name.endsWith(".zip")) packages.push(name);
+      i += 1;
+    }
+  }
+
+  return { rawLines, packages, packageHashes, entries };
+}
+
 export async function getPackageManifest(
   versionPath,
   channel,
   binaryTypeConfig,
   arch,
   version,
+  { hosts, fetchImpl = fetch, timeoutMs = DEFAULT_TEXT_TIMEOUT_MS, retries = DEFAULT_RETRIES } = {},
 ) {
-  let url = `${versionPath}rbxPkgManifest.txt`;
   let text;
+  const primaryUrls = cdnUrlsFor(versionPath, "rbxPkgManifest.txt", hosts);
   try {
-    text = await fetchText(url);
+    text = await fetchText(primaryUrls, { fetchImpl, timeoutMs, retries });
   } catch (err) {
     // Same "just try channel/common" fallback rdd's browser code does.
+    const hostBase = hosts?.length ? normalizeHosts(hosts)[0] : HOST_PATH;
     const fallback = buildVersionPath({
       channel: "common",
       binaryTypeConfig,
       arch,
       version,
+      hostPath: hostBase,
     });
     console.warn(
       `  manifest fetch failed on requested channel (${err.message}), retrying on channel/common...`,
     );
-    text = await fetchText(`${fallback.versionPath}rbxPkgManifest.txt`);
+    const fallbackUrls = cdnUrlsFor(fallback.versionPath, "rbxPkgManifest.txt", hosts);
+    text = await fetchText(fallbackUrls, { fetchImpl, timeoutMs, retries });
     versionPath = fallback.versionPath;
   }
 
-  const lines = text.split("\n").map((l) => l.trim());
-  if (lines[0] !== "v0") {
-    throw new Error(
-      `unknown rbxPkgManifest format version; expected "v0", got "${lines[0]}"`,
-    );
-  }
-
-  const packages = lines.filter((l) => l.endsWith(".zip"));
+  const { rawLines, packages, packageHashes, entries } = parsePkgManifest(text);
 
   // Same category sniff rdd does: presence of RobloxApp.zip vs
   // RobloxStudio.zip in the manifest determines player vs studio, and is
   // cross-checked against the requested binaryType.
   let category;
-  if (lines.includes("RobloxApp.zip")) {
+  if (rawLines.includes("RobloxApp.zip")) {
     category = "player";
     if (binaryTypeConfig.category !== "player") {
       throw new Error(
         `binaryType expects category "${binaryTypeConfig.category}", but manifest contains "RobloxApp.zip" (player)`,
       );
     }
-  } else if (lines.includes("RobloxStudio.zip")) {
+  } else if (rawLines.includes("RobloxStudio.zip")) {
     category = "studio";
     if (binaryTypeConfig.category !== "studio") {
       throw new Error(
@@ -189,7 +362,7 @@ export async function getPackageManifest(
     );
   }
 
-  return { packages, category, versionPath };
+  return { packages, packageHashes, entries, category, versionPath };
 }
 
 async function writeAppSettings(outDir) {
@@ -199,21 +372,20 @@ async function writeAppSettings(outDir) {
   );
 }
 
-async function downloadAndExtractPackage(
-  versionPath,
-  pkgName,
-  extractRoot,
-  outDir,
-) {
-  const buf = await fetchBuffer(`${versionPath}${pkgName}`);
+async function extractWithJsZip(buf, destRoot) {
   const zip = await JSZip.loadAsync(buf);
-  const destRoot = path.join(outDir, extractRoot);
-  await mkdir(destRoot, { recursive: true });
+  const resolvedRoot = path.resolve(destRoot);
 
   for (const entry of Object.values(zip.files)) {
     // rdd normalizes backslashes in zip entry paths before writing.
     const fixedName = entry.name.replace(/\\/g, "/");
-    const destPath = path.join(destRoot, fixedName);
+    const destPath = path.resolve(resolvedRoot, fixedName);
+    if (
+      destPath !== resolvedRoot &&
+      !destPath.startsWith(resolvedRoot + path.sep)
+    ) {
+      throw new Error(`refusing zip entry outside target dir: ${entry.name}`);
+    }
     if (entry.dir) {
       await mkdir(destPath, { recursive: true });
       continue;
@@ -224,99 +396,224 @@ async function downloadAndExtractPackage(
   }
 }
 
+async function extractPackageBuffer(
+  buf,
+  pkgName,
+  destRoot,
+  { tmpDir, useTar = true, extractZip } = {},
+) {
+  await mkdir(destRoot, { recursive: true });
+  if (typeof extractZip === "function") {
+    const zipPath = path.join(tmpDir, `${Date.now()}-${Math.random().toString(16).slice(2)}-${pkgName}`);
+    await writeFile(zipPath, buf);
+    try {
+      await extractZip(zipPath, destRoot);
+    } finally {
+      await rm(zipPath, { force: true }).catch(() => {});
+    }
+    return;
+  }
+  if (useTar && TAR_EXE && existsSync(TAR_EXE)) {
+    const zipPath = path.join(tmpDir, `${Date.now()}-${Math.random().toString(16).slice(2)}-${pkgName}`);
+    await writeFile(zipPath, buf);
+    try {
+      await execFileAsync(TAR_EXE, ["-xf", zipPath, "-C", destRoot]);
+      return;
+    } catch {
+      // Fall back to JSZip if bsdtar fails on an archive.
+    } finally {
+      await rm(zipPath, { force: true }).catch(() => {});
+    }
+  }
+  await extractWithJsZip(buf, destRoot);
+}
+
+function verifyMd5(buf, expectedMd5, pkgName) {
+  if (!expectedMd5) return;
+  const actual = createHash("md5").update(buf).digest("hex");
+  if (actual !== expectedMd5) {
+    throw new Error(`MD5 mismatch for ${pkgName}: expected ${expectedMd5}, got ${actual}`);
+  }
+}
+
+async function downloadAndExtractPackage(
+  versionPath,
+  pkgName,
+  extractRoot,
+  outDir,
+  {
+    pkgIndex = 0,
+    expectedMd5,
+    hosts,
+    retries = DEFAULT_RETRIES,
+    timeoutMs = DEFAULT_BINARY_TIMEOUT_MS,
+    fetchImpl = fetch,
+    tmpDir,
+    useTar = true,
+    extractZip,
+  } = {},
+) {
+  const urls = cdnUrlsFor(versionPath, pkgName, hosts);
+  const buf = await fetchBuffer(urls, {
+    startIndex: pkgIndex,
+    retries,
+    timeoutMs,
+    fetchImpl,
+    verify: expectedMd5 ? (data) => verifyMd5(data, expectedMd5, pkgName) : undefined,
+  });
+  const destRoot = path.join(outDir, extractRoot);
+  await extractPackageBuffer(buf, pkgName, destRoot, { tmpDir, useTar, extractZip });
+}
+
 export async function downloadWindows({
   args,
   extractRootsTable,
   binaryTypeConfig,
+  fetchImpl = fetch,
+  extractZip,
 }) {
   const outDir = path.resolve(args.out);
   await mkdir(outDir, { recursive: true });
+  const quiet = Boolean(args.quiet);
+  const log = quiet ? () => {} : (...m) => console.log(...m);
+  const hosts = normalizeHosts(args.hosts);
+  const retries = Math.max(1, Number(args.retries) || DEFAULT_RETRIES);
+  const concurrency = Math.max(1, Number(args.concurrency) || DEFAULT_WINDOWS_CONCURRENCY);
+  const useTar = args.useTar !== false;
 
-  console.log(`Resolving ${args.binaryType} version...`);
+  log(`Resolving ${args.binaryType} version...`);
   const version = args.version
     ? normalizeVersion(args.version)
-    : await resolveVersion(args.channel, args.binaryType);
-  console.log(`  version: ${version}`);
+    : await resolveVersion(args.channel, args.binaryType, { fetchImpl });
+  log(`  version: ${version}`);
 
   const { versionPath: initialVersionPath } = buildVersionPath({
     channel: args.channel,
     binaryTypeConfig,
     arch: args.arch,
     version,
+    hostPath: hosts[0],
   });
 
-  console.log(`Fetching package manifest...`);
-  const { packages, category, versionPath } = await getPackageManifest(
+  log(`Fetching package manifest...`);
+  const { packages, packageHashes, category, versionPath } = await getPackageManifest(
     initialVersionPath,
     args.channel,
     binaryTypeConfig,
     args.arch,
     version,
+    {
+      hosts,
+      fetchImpl,
+      retries,
+      timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
+    },
   );
-  console.log(`  ${packages.length} packages listed (category: ${category})`);
+  log(`  ${packages.length} packages listed (category: ${category})`);
 
   const roots = extractRootsTable[category];
   if (!roots)
     throw new Error(`No extract-root table for category "${category}"`);
 
-  for (const pkgName of packages) {
-    const extractRoot = roots[pkgName];
-    if (extractRoot === undefined) {
-      // Matches rdd's own behavior: unknown packages aren't dropped, they
-      // get placed at the root of the output so nothing is silently lost.
-      console.warn(
-        `  ! "${pkgName}" not in extract-root table — placing at output root, same as rdd does for unknown packages`,
-      );
-      const buf = await fetchBuffer(`${versionPath}${pkgName}`);
-      await writeFile(path.join(outDir, pkgName), buf);
-      continue;
-    }
-    console.log(`  -> ${pkgName}  (into ${extractRoot || "."})`);
-    await downloadAndExtractPackage(versionPath, pkgName, extractRoot, outDir);
+  const tmpDir = await mkdtemp(path.join(tmpdir(), "rdd-"));
+  try {
+    let nextIndex = 0;
+    const workerCount = Math.min(concurrency, Math.max(1, packages.length));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < packages.length) {
+          const idx = nextIndex++;
+          const pkgName = packages[idx];
+          const expectedMd5 = packageHashes[pkgName];
+          const extractRoot = roots[pkgName];
+          if (extractRoot === undefined) {
+            // Matches rdd's own behavior: unknown packages aren't dropped, they
+            // get placed at the root of the output so nothing is silently lost.
+            if (!quiet) {
+              console.warn(
+                `  ! "${pkgName}" not in extract-root table — placing at output root, same as rdd does for unknown packages`,
+              );
+            }
+            const buf = await fetchBuffer(cdnUrlsFor(versionPath, pkgName, hosts), {
+              startIndex: idx,
+              retries,
+              timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+              fetchImpl,
+              verify: expectedMd5 ? (data) => verifyMd5(data, expectedMd5, pkgName) : undefined,
+            });
+            await writeFile(path.join(outDir, pkgName), buf);
+            continue;
+          }
+          log(`  -> ${pkgName}  (into ${extractRoot || "."})`);
+          await downloadAndExtractPackage(versionPath, pkgName, extractRoot, outDir, {
+            pkgIndex: idx,
+            expectedMd5,
+            hosts,
+            retries,
+            timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+            fetchImpl,
+            tmpDir,
+            useTar,
+            extractZip,
+          });
+        }
+      }),
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  console.log("Writing AppSettings.xml...");
+  log("Writing AppSettings.xml...");
   await writeAppSettings(outDir);
 
   const exePath = path.join(
     outDir,
     category === "studio" ? "RobloxStudioBeta.exe" : "RobloxPlayerBeta.exe",
   );
-  console.log(`\nDone. Extracted to: ${outDir}`);
-  if (existsSync(exePath)) console.log(`Executable: ${exePath}`);
+  log(`\nDone. Extracted to: ${outDir}`);
+  if (existsSync(exePath)) log(`Executable: ${exePath}`);
 }
 
 // ---- Mac: single direct zip, no manifest ----
 
-export async function downloadMac({ args, binaryTypeConfig }) {
+export async function downloadMac({ args, binaryTypeConfig, fetchImpl = fetch }) {
   const outDir = path.resolve(args.out);
   await mkdir(outDir, { recursive: true });
+  const quiet = Boolean(args.quiet);
+  const log = quiet ? () => {} : (...m) => console.log(...m);
+  const hosts = normalizeHosts(args.hosts);
+  const retries = Math.max(1, Number(args.retries) || DEFAULT_RETRIES);
 
-  console.log(`Resolving ${args.binaryType} version...`);
+  log(`Resolving ${args.binaryType} version...`);
   const version = args.version
     ? normalizeVersion(args.version)
-    : await resolveVersion(args.channel, args.binaryType);
-  console.log(`  version: ${version}`);
+    : await resolveVersion(args.channel, args.binaryType, { fetchImpl });
+  log(`  version: ${version}`);
 
   const { versionPath, resolvedArch } = buildVersionPath({
     channel: args.channel,
     binaryTypeConfig,
     arch: args.arch,
     version,
+    hostPath: hosts[0],
   });
-  console.log(`  arch: ${resolvedArch}`);
+  log(`  arch: ${resolvedArch}`);
 
   const zipFileName = binaryTypeConfig.zipFileName;
-  const url = `${versionPath}${zipFileName}`;
-  console.log(`Downloading ${zipFileName}...`);
-  const buf = await fetchBuffer(url);
+  const urls = cdnUrlsFor(versionPath, zipFileName, hosts);
+  log(`Downloading ${zipFileName}...`);
+  const buf = await fetchBuffer(urls, {
+    retries,
+    timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+    fetchImpl,
+  });
 
   const outFileName = `${args.channel}-${args.binaryType}-${version}.zip`;
   const outPath = path.join(outDir, outFileName);
   await writeFile(outPath, buf);
 
-  console.log(`\nDone. Saved: ${outPath}`);
-  console.log(
+  log(`\nDone. Saved: ${outPath}`);
+  log(
     `(Mac builds ship as a single pre-assembled zip — rdd doesn't do package-by-package extraction for these, and neither do we. Unzip it directly.)`,
   );
 }
@@ -367,21 +664,27 @@ export function parseFsIndex(input) {
   return entries;
 }
 
-export async function downloadWeb({ args, binaryTypeConfig }) {
+export async function downloadWeb({ args, binaryTypeConfig, fetchImpl = fetch }) {
   const outDir = path.resolve(args.out);
   await mkdir(outDir, { recursive: true });
+  const quiet = Boolean(args.quiet);
+  const log = quiet ? () => {} : (...m) => console.log(...m);
+  const hosts = normalizeHosts(args.hosts);
+  const retries = Math.max(1, Number(args.retries) || DEFAULT_RETRIES);
+  const concurrency = Math.max(1, Number(args.concurrency) || WEB_CONCURRENCY);
 
-  console.log(`Resolving ${args.binaryType} version...`);
+  log(`Resolving ${args.binaryType} version...`);
   const version = args.version
     ? normalizeVersion(args.version)
-    : await resolveVersion(args.channel, args.binaryType);
-  console.log(`  version: ${version}`);
+    : await resolveVersion(args.channel, args.binaryType, { fetchImpl });
+  log(`  version: ${version}`);
 
   const { versionPath } = buildVersionPath({
     channel: args.channel,
     binaryTypeConfig,
     arch: args.arch,
     version,
+    hostPath: hosts[0],
   });
   const base = `${versionPath}RobloxWebClient`;
 
@@ -389,18 +692,28 @@ export async function downloadWeb({ args, binaryTypeConfig }) {
   let indexRaw;
   let metadata;
 
-  console.log("Fetching WebClient.fsindex.txt...");
+  log("Fetching WebClient.fsindex.txt...");
   try {
-    indexRaw = await fetchBuffer(`${base}/WebClient.fsindex.txt`);
+    indexRaw = await fetchBuffer(cdnUrlsFor(base, "/WebClient.fsindex.txt", hosts), {
+      retries,
+      timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
+      fetchImpl,
+    });
     metadata = parseFsIndex(indexRaw);
   } catch (err) {
-    console.warn(`  WebClient.fsindex.txt failed (${err.message}), trying WebClient.metadata.json...`);
+    if (!quiet) {
+      console.warn(`  WebClient.fsindex.txt failed (${err.message}), trying WebClient.metadata.json...`);
+    }
     indexFileName = "WebClient.metadata.json";
-    const metadataText = await fetchText(`${base}/WebClient.metadata.json`);
+    const metadataText = await fetchText(cdnUrlsFor(base, "/WebClient.metadata.json", hosts), {
+      retries,
+      timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
+      fetchImpl,
+    });
     indexRaw = metadataText;
     metadata = JSON.parse(metadataText);
   }
-  console.log(`  ${metadata.length} files listed`);
+  log(`  ${metadata.length} files listed`);
 
   const jobs = [
     ...WEB_ROOT_FILES.map((name) => ({ rel: `/${name}`, optional: false })),
@@ -415,23 +728,29 @@ export async function downloadWeb({ args, binaryTypeConfig }) {
   let next = 0;
   async function worker() {
     while (next < jobs.length) {
-      const { rel, optional } = jobs[next++];
+      const idx = next++;
+      const { rel, optional } = jobs[idx];
       const destPath = path.resolve(outDir, "." + rel);
       if (!destPath.startsWith(outDir + path.sep)) {
         throw new Error(`refusing path outside output dir: ${rel}`);
       }
       try {
-        const buf = await fetchBuffer(`${base}${rel}`);
+        const buf = await fetchBuffer(cdnUrlsFor(base, rel, hosts), {
+          startIndex: idx,
+          retries,
+          timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+          fetchImpl,
+        });
         await mkdir(path.dirname(destPath), { recursive: true });
         await writeFile(destPath, buf);
       } catch (err) {
         if (!optional) throw err;
         failed.push({ path: rel, error: err.message });
       }
-      if (++done % 200 === 0) console.log(`  ${done}/${jobs.length}`);
+      if (++done % 200 === 0) log(`  ${done}/${jobs.length}`);
     }
   }
-  await Promise.all(Array.from({ length: WEB_CONCURRENCY }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, jobs.length)) }, worker));
 
   // Optional top-level files aren't in the metadata and may be absent;
   // WebFlags.json returned 403 on every live version tested.
@@ -451,14 +770,14 @@ export async function downloadWeb({ args, binaryTypeConfig }) {
     ),
   );
 
-  if (missing.length) {
+  if (missing.length && !quiet) {
     console.warn(`\n${missing.length} file(s) failed (see download-report.json):`);
     for (const f of missing.slice(0, 20)) console.warn(`  ${f.path} (${f.error})`);
   }
-  console.log(`\nDone. Saved to: ${outDir}`);
+  log(`\nDone. Saved to: ${outDir}`);
 }
 
-export async function run({ args, extractRootsTable, binaryTypesTable }) {
+export async function run({ args, extractRootsTable, binaryTypesTable, fetchImpl = fetch, extractZip }) {
   const binaryTypeConfig = (binaryTypesTable || STATIC_BINARY_TYPES)[
     args.binaryType
   ];
@@ -469,10 +788,10 @@ export async function run({ args, extractRootsTable, binaryTypesTable }) {
   }
 
   if (binaryTypeConfig.platform === "mac") {
-    await downloadMac({ args, binaryTypeConfig });
+    await downloadMac({ args, binaryTypeConfig, fetchImpl });
   } else if (binaryTypeConfig.platform === "web") {
-    await downloadWeb({ args, binaryTypeConfig });
+    await downloadWeb({ args, binaryTypeConfig, fetchImpl });
   } else {
-    await downloadWindows({ args, extractRootsTable, binaryTypeConfig });
+    await downloadWindows({ args, extractRootsTable, binaryTypeConfig, fetchImpl, extractZip });
   }
 }

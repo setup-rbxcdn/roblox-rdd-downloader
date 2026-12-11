@@ -1,0 +1,204 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import JSZip from "jszip";
+import {
+  CDN_HOSTS,
+  CLIENTSETTINGS_HOST,
+  CLIENTSETTINGS_HOSTS,
+  HOST_PATH,
+  buildVersionPath,
+  download,
+  parsePkgManifest,
+  resolveVersion,
+} from "./index.mjs";
+
+const md5 = (buf) => createHash("md5").update(buf).digest("hex");
+
+async function makeZipBuffer(files) {
+  const zip = new JSZip();
+  for (const [name, content] of Object.entries(files)) {
+    zip.file(name, content);
+  }
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
+test("backwards-compatible constants and buildVersionPath shape", () => {
+  assert.equal(HOST_PATH, "https://setup.rbxcdn.com");
+  assert.equal(CLIENTSETTINGS_HOST, "https://clientsettingscdn.roblox.com");
+  assert.ok(CDN_HOSTS.includes("https://setup.rbxcdn.com"));
+  assert.ok(CDN_HOSTS.includes("https://setup-aws.rbxcdn.com"));
+  assert.ok(CLIENTSETTINGS_HOSTS.includes("https://clientsettings.roblox.com"));
+
+  const built = buildVersionPath({
+    channel: "LIVE",
+    binaryTypeConfig: { blobDirs: { "x86-64": "/" } },
+    version: "version-abc123",
+  });
+  assert.equal(built.channelPath, "https://setup.rbxcdn.com");
+  assert.equal(built.blobDir, "/");
+  assert.equal(built.versionPath, "https://setup.rbxcdn.com/version-abc123-");
+  assert.equal(built.resolvedArch, "x86-64");
+});
+
+test("parsePkgManifest extracts packages, MD5 hashes, and ignores non-zip entries", () => {
+  const manifest = [
+    "v0",
+    "RobloxApp.zip",
+    "0123456789abcdef0123456789abcdef",
+    "10",
+    "20",
+    "RobloxPlayerInstaller.exe",
+    "fedcba9876543210fedcba9876543210",
+    "5",
+    "5",
+  ].join("\n");
+
+  const parsed = parsePkgManifest(manifest);
+  assert.deepEqual(parsed.packages, ["RobloxApp.zip"]);
+  assert.deepEqual(parsed.packageHashes, {
+    "RobloxApp.zip": "0123456789abcdef0123456789abcdef",
+  });
+  assert.equal(parsed.entries.length, 2);
+});
+
+test("resolveVersion fails over across CLIENTSETTINGS_HOSTS", async () => {
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (url.startsWith("https://clientsettings.roblox.com")) {
+      throw new Error("timeout");
+    }
+    return new Response(JSON.stringify({ clientVersionUpload: "version-999" }), {
+      status: 200,
+    });
+  };
+  const v = await resolveVersion("LIVE", "WindowsPlayer", { fetchImpl });
+  assert.equal(v, "version-999");
+  assert.equal(seen.length, 2);
+});
+
+test("downloadWindows load-balances across CDN hosts, fails over on MD5 mismatch, runs in parallel, and extracts", async (t) => {
+  const out = await mkdtemp(path.join(tmpdir(), "rdd-test-"));
+  t.after(() => rm(out, { recursive: true, force: true }));
+
+  const appZip = await makeZipBuffer({
+    "RobloxPlayerBeta.exe": "exe-bytes",
+    "RobloxPlayerBeta.dll": "dll-bytes",
+  });
+  const cfgZip = await makeZipBuffer({
+    "nested\\sub.json": '{"ok":true}',
+  });
+  const shadersZip = await makeZipBuffer({
+    "s.fx": "shader",
+  });
+
+  const manifest = [
+    "v0",
+    "RobloxApp.zip",
+    md5(appZip),
+    String(appZip.length),
+    "20",
+    "content-configs.zip",
+    md5(cfgZip),
+    String(cfgZip.length),
+    "20",
+    "shaders.zip",
+    md5(shadersZip),
+    String(shadersZip.length),
+    "20",
+  ].join("\n");
+
+  let inflight = 0;
+  let maxInflight = 0;
+  const hostHits = [];
+  let corruptedOnce = false;
+
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    hostHits.push(`${u.origin}${u.pathname}`);
+    if (u.pathname.endsWith("rbxPkgManifest.txt")) {
+      return new Response(manifest, { status: 200 });
+    }
+    inflight++;
+    maxInflight = Math.max(maxInflight, inflight);
+    await new Promise((r) => setTimeout(r, 25));
+    inflight--;
+
+    if (u.pathname.endsWith("RobloxApp.zip")) {
+      // Simulate transient 502 on cdn1 for package 0
+      if (u.origin === "https://cdn1.example") {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response(appZip, { status: 200 });
+    }
+    if (u.pathname.endsWith("content-configs.zip")) {
+      // Simulate corrupted bytes once on first attempt (triggers MD5 mismatch -> failover)
+      if (!corruptedOnce) {
+        corruptedOnce = true;
+        return new Response(Buffer.from("corrupted"), { status: 200 });
+      }
+      return new Response(cfgZip, { status: 200 });
+    }
+    if (u.pathname.endsWith("shaders.zip")) {
+      return new Response(shadersZip, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const result = await download({
+    binaryType: "WindowsPlayer",
+    version: "version-abc123",
+    out,
+    concurrency: 3,
+    hosts: ["https://cdn1.example", "https://cdn2.example", "https://cdn3.example"],
+    quiet: true,
+    fetchImpl,
+  });
+
+  assert.equal(result.outDir, out);
+  assert.ok(maxInflight >= 2, `expected parallel downloads, got maxInflight=${maxInflight}`);
+  // Package 0 started on cdn1 (failed 502) -> failed over to cdn2; package 1 started on cdn2 (MD5 fail) -> cdn3; package 2 started on cdn3
+  assert.ok(hostHits.includes("https://cdn1.example/version-abc123-RobloxApp.zip"));
+  assert.ok(hostHits.includes("https://cdn2.example/version-abc123-RobloxApp.zip"));
+  assert.ok(hostHits.includes("https://cdn2.example/version-abc123-content-configs.zip"));
+  assert.ok(hostHits.includes("https://cdn3.example/version-abc123-content-configs.zip"));
+  assert.ok(hostHits.includes("https://cdn3.example/version-abc123-shaders.zip"));
+
+  assert.equal(await readFile(path.join(out, "RobloxPlayerBeta.exe"), "utf8"), "exe-bytes");
+  assert.equal(await readFile(path.join(out, "content", "configs", "nested", "sub.json"), "utf8"), '{"ok":true}');
+  assert.equal(await readFile(path.join(out, "shaders", "s.fx"), "utf8"), "shader");
+  assert.equal(existsSync(path.join(out, "AppSettings.xml")), true);
+});
+
+test("JSZip fallback rejects zip-slip traversal paths", async (t) => {
+  const out = await mkdtemp(path.join(tmpdir(), "rdd-slip-"));
+  t.after(() => rm(out, { recursive: true, force: true }));
+
+  const evilZip = await makeZipBuffer({ "../escaped.txt": "bad" });
+  const manifest = `v0\nRobloxApp.zip\n${md5(evilZip)}\n${evilZip.length}\n10\n`;
+
+  const fetchImpl = async (url) => {
+    if (url.endsWith("rbxPkgManifest.txt")) return new Response(manifest, { status: 200 });
+    return new Response(evilZip, { status: 200 });
+  };
+
+  await assert.rejects(
+    () =>
+      download({
+        binaryType: "WindowsPlayer",
+        version: "version-evil",
+        out,
+        useTar: false,
+        quiet: true,
+        hosts: ["https://cdn1.example"],
+        retries: 1,
+        fetchImpl,
+      }),
+    /outside target dir/,
+  );
+});

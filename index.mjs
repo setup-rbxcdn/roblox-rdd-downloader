@@ -13,13 +13,18 @@ import {
   resolveVersion,
   normalizeVersion,
   buildVersionPath,
+  parsePkgManifest,
   getPackageManifest,
   downloadWindows,
   downloadMac,
   downloadWeb,
   parseFsIndex,
+  fetchWithRetry,
   fetchText,
+  fetchBuffer,
+  CDN_HOSTS,
   HOST_PATH,
+  CLIENTSETTINGS_HOSTS,
   CLIENTSETTINGS_HOST,
 } from "./rdd-core.mjs";
 import {
@@ -38,6 +43,13 @@ function normalizeOptions(options = {}) {
     binaryType,
     arch: options.arch,
     out: options.out || `./${binaryType}`,
+    concurrency: options.concurrency,
+    hosts: options.hosts,
+    retries: options.retries,
+    timeoutMs: options.timeoutMs,
+    manifestTimeoutMs: options.manifestTimeoutMs,
+    useTar: options.useTar,
+    quiet: options.quiet,
   };
 }
 
@@ -51,11 +63,24 @@ function normalizeOptions(options = {}) {
  * @param {string} [options.version] - pin an exact version hash instead of resolving latest
  * @param {"arm64"|"x86-64"} [options.arch] - Mac only
  * @param {string} [options.out] - output directory, defaults to "./<binaryType>"
+ * @param {number} [options.concurrency] - parallel download workers (defaults: 4 Windows, 16 Web)
+ * @param {string[]} [options.hosts] - CDN base URLs for load balancing & failover
+ * @param {number} [options.retries] - retry attempts across CDN hosts
+ * @param {number} [options.timeoutMs] - per-request timeout for packages/files in ms
+ * @param {number} [options.manifestTimeoutMs] - per-request timeout for manifests in ms
+ * @param {boolean} [options.useTar=true] - use native tar.exe on Windows when available
+ * @param {boolean} [options.quiet=false] - suppress progress logs
  * @returns {Promise<{outDir: string}>}
  */
 export async function download(options = {}) {
   const args = normalizeOptions(options);
-  await run({ args, extractRootsTable: STATIC_EXTRACT_ROOTS, binaryTypesTable: STATIC_BINARY_TYPES });
+  await run({
+    args,
+    extractRootsTable: STATIC_EXTRACT_ROOTS,
+    binaryTypesTable: STATIC_BINARY_TYPES,
+    fetchImpl: options.fetchImpl,
+    extractZip: options.extractZip,
+  });
   return { outDir: args.out };
 }
 
@@ -88,7 +113,13 @@ export async function downloadLive(options = {}) {
     // want the console diagnostics can use rdd-download-live.mjs directly
   }
 
-  await run({ args, extractRootsTable, binaryTypesTable });
+  await run({
+    args,
+    extractRootsTable,
+    binaryTypesTable,
+    fetchImpl: options.fetchImpl,
+    extractZip: options.extractZip,
+  });
   return { outDir: args.out, usedLiveTable };
 }
 
@@ -123,14 +154,21 @@ export async function getLatestVersion({ binaryType = "WindowsStudio64", channel
 // Re-exported for advanced/lower-level use.
 export {
   normalizeVersion,
+  resolveVersion,
   buildVersionPath,
+  parsePkgManifest,
   getPackageManifest,
   downloadWindows,
   downloadMac,
   downloadWeb,
   parseFsIndex,
+  fetchWithRetry,
+  fetchText,
+  fetchBuffer,
   STATIC_EXTRACT_ROOTS as extractRoots,
   STATIC_BINARY_TYPES as binaryTypes,
+  CDN_HOSTS,
   HOST_PATH,
+  CLIENTSETTINGS_HOSTS,
   CLIENTSETTINGS_HOST,
 };

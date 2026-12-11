@@ -7,6 +7,9 @@
   "exports": {
     ".": "./index.mjs"
   },
+  "scripts": {
+    "test": "node --test"
+  },
   "bin": {
     "rdd-download": "./rdd-download.mjs",
     "rdd-download-live": "./rdd-download-live.mjs"
