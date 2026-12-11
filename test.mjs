@@ -245,3 +245,23 @@ test("S3_FALLBACK_HOST is not in CDN_HOSTS and is used only after all default CD
   ]);
   assert.equal(await readFile(path.join(out, "RobloxPlayerBeta.exe"), "utf8"), "s3-exe");
 });
+
+test("channel 'production' and 'live' resolve like 'LIVE'", async () => {
+  for (const ch of ["production", "PRODUCTION", "live"]) {
+    const built = buildVersionPath({
+      channel: ch,
+      binaryTypeConfig: { blobDirs: { "x86-64": "/" } },
+      version: "version-abc123",
+    });
+    assert.equal(built.channelPath, "https://setup.rbxcdn.com");
+    assert.equal(built.versionPath, "https://setup.rbxcdn.com/version-abc123-");
+  }
+
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    return new Response(JSON.stringify({ clientVersionUpload: "version-prod" }), { status: 200 });
+  };
+  assert.equal(await resolveVersion("production", "WindowsPlayer", { fetchImpl }), "version-prod");
+  assert.equal(seen[0], `${CLIENTSETTINGS_HOSTS[0]}/v2/client-version/WindowsPlayer`);
+});

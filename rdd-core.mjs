@@ -199,14 +199,18 @@ export function normalizeVersion(version) {
   return v;
 }
 
+function normalizeChannel(channel) {
+  const c = String(channel || "").trim().toLowerCase();
+  return !c || c === "live" || c === "production" ? "LIVE" : c;
+}
+
 /** Resolve the current version hash for a channel + binary type via clientsettings. */
 export async function resolveVersion(
   channel,
   binaryType,
   { fetchImpl = fetch, timeoutMs = DEFAULT_TEXT_TIMEOUT_MS } = {},
 ) {
-  const channelNorm =
-    channel && channel !== "LIVE" ? channel.toLowerCase() : "LIVE";
+  const channelNorm = normalizeChannel(channel);
   const channelSeg = channelNorm !== "LIVE" ? `/channel/${channelNorm}` : "";
   const primaryUrls = CLIENTSETTINGS_HOSTS.map(
     (host) => `${host}/v2/client-version/${binaryType}${channelSeg}`,
@@ -252,8 +256,7 @@ export function buildVersionPath({
   version,
   hostPath = HOST_PATH,
 }) {
-  const channelNorm =
-    channel && channel !== "LIVE" ? channel.toLowerCase() : "LIVE";
+  const channelNorm = normalizeChannel(channel);
   const channelPrefix =
     channelNorm === "LIVE" ? "" : `/channel/${channelNorm}`;
   const cleanHost = String(hostPath || HOST_PATH).replace(/\/+$/, "");
