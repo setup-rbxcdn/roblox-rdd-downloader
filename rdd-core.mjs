@@ -33,10 +33,10 @@ export const CDN_HOSTS = [
 ];
 export const HOST_PATH = CDN_HOSTS[0];
 export const CLIENTSETTINGS_HOSTS = [
-  "https://clientsettings.roblox.com",
   "https://clientsettingscdn.roblox.com",
+  "https://clientsettings.roblox.com",
 ];
-export const CLIENTSETTINGS_HOST = "https://clientsettingscdn.roblox.com";
+export const CLIENTSETTINGS_HOST = CLIENTSETTINGS_HOSTS[0];
 
 const DEFAULT_TEXT_TIMEOUT_MS = 20_000;
 const DEFAULT_BINARY_TIMEOUT_MS = 120_000;

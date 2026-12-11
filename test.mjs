@@ -30,8 +30,9 @@ async function makeZipBuffer(files) {
 test("backwards-compatible constants and buildVersionPath shape", () => {
   assert.equal(HOST_PATH, "https://setup.rbxcdn.com");
   assert.equal(CLIENTSETTINGS_HOST, "https://clientsettingscdn.roblox.com");
-  assert.ok(CDN_HOSTS.includes("https://setup.rbxcdn.com"));
+  assert.equal(CDN_HOSTS[0], "https://setup.rbxcdn.com");
   assert.ok(CDN_HOSTS.includes("https://setup-aws.rbxcdn.com"));
+  assert.equal(CLIENTSETTINGS_HOSTS[0], "https://clientsettingscdn.roblox.com");
   assert.ok(CLIENTSETTINGS_HOSTS.includes("https://clientsettings.roblox.com"));
 
   const built = buildVersionPath({
@@ -70,7 +71,7 @@ test("resolveVersion fails over across CLIENTSETTINGS_HOSTS", async () => {
   const seen = [];
   const fetchImpl = async (url) => {
     seen.push(url);
-    if (url.startsWith("https://clientsettings.roblox.com")) {
+    if (url.startsWith(CLIENTSETTINGS_HOSTS[0])) {
       throw new Error("timeout");
     }
     return new Response(JSON.stringify({ clientVersionUpload: "version-999" }), {
@@ -80,6 +81,8 @@ test("resolveVersion fails over across CLIENTSETTINGS_HOSTS", async () => {
   const v = await resolveVersion("LIVE", "WindowsPlayer", { fetchImpl });
   assert.equal(v, "version-999");
   assert.equal(seen.length, 2);
+  assert.ok(seen[0].startsWith(CLIENTSETTINGS_HOSTS[0]));
+  assert.ok(seen[1].startsWith(CLIENTSETTINGS_HOSTS[1]));
 });
 
 test("downloadWindows load-balances across CDN hosts, fails over on MD5 mismatch, runs in parallel, and extracts", async (t) => {
