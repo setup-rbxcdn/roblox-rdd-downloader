@@ -10,8 +10,10 @@ import {
   CDN_HOSTS,
   S3_FALLBACK_HOST,
   CLIENTSETTINGS_HOSTS,
+  RDD_SOURCE_URLS,
   buildVersionPath,
   download,
+  fetchLiveTables,
   parsePkgManifest,
   resolveVersion,
 } from "./index.mjs";
@@ -260,4 +262,37 @@ test("channel 'production' and 'live' resolve like 'LIVE'", async () => {
   };
   assert.equal(await resolveVersion("production", "WindowsPlayer", { fetchImpl }), "version-prod");
   assert.equal(seen[0], `${CLIENTSETTINGS_HOSTS[0]}/v2/client-version/WindowsPlayer`);
+});
+
+test("fetchLiveTables fails over across RDD_SOURCE_URLS and rejects traversal paths", async () => {
+  assert.equal(RDD_SOURCE_URLS.length, 3);
+  assert.ok(RDD_SOURCE_URLS[0].includes("setup-rbxcdn/roblox-rdd-downloader"));
+  assert.ok(RDD_SOURCE_URLS[1].includes("ActualMasterOogway/rdd"));
+  assert.ok(RDD_SOURCE_URLS[2].includes("rdd.weao.gg"));
+
+  const seen = [];
+  const validSource = [
+    "const extractRoots = {",
+    "  player: {",
+    '    "RobloxApp.zip": "",',
+    '    "shaders.zip": "shaders/",',
+    "  },",
+    "  studio: {",
+    '    "RobloxStudio.zip": "",',
+    "  },",
+    "};",
+  ].join("\n");
+
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (url === RDD_SOURCE_URLS[0]) return new Response("not found", { status: 404 });
+    if (url === RDD_SOURCE_URLS[1]) {
+      return new Response('const extractRoots = {\n  player: { "RobloxApp.zip": "../evil/" },\n  studio: {},\n};', { status: 200 });
+    }
+    return new Response(validSource, { status: 200 });
+  };
+
+  const live = await fetchLiveTables({ fetchImpl });
+  assert.deepEqual(seen, RDD_SOURCE_URLS);
+  assert.equal(live.extractRoots.player["shaders.zip"], "shaders/");
 });

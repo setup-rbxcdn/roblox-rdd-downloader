@@ -1,39 +1,16 @@
 #!/usr/bin/env node
-// rdd-download-live.mjs — pulls extractRoots (and, where present,
-// binaryTypes) from latte-soft/rdd's own source at runtime, so it stays
-// in sync automatically if upstream changes the manifest mapping. Falls
-// back to the static table on any fetch/parse failure.
+// rdd-download-live.mjs — pulls extractRoots at runtime from
+// RDD_SOURCE_URLS (self-hosted table -> ActualMasterOogway/rdd -> rdd.weao.gg),
+// falling back to the checked-in static table on any fetch/parse failure.
 //
 // Usage is identical to rdd-download.mjs.
 
-import vm from "node:vm";
-import { parseArgs, run, HELP_TEXT, fetchText } from "./rdd-core.mjs";
+import { parseArgs, run, HELP_TEXT } from "./rdd-core.mjs";
+import { fetchLiveTables } from "./index.mjs";
 import {
   extractRoots as STATIC_EXTRACT_ROOTS,
   binaryTypes as STATIC_BINARY_TYPES,
 } from "./rdd-studio.static-tables.mjs";
-
-const RDD_SOURCE_URL = "https://raw.githubusercontent.com/latte-soft/rdd/master/src/js/rdd.js";
-
-async function fetchLiveTables() {
-  const src = await fetchText(RDD_SOURCE_URL);
-
-  const extractRootsMatch = src.match(/(?:const|let|var)\s+extractRoots\s*=\s*(\{[\s\S]*?\n\});/);
-  if (!extractRootsMatch) throw new Error("could not locate extractRoots object in upstream source");
-
-  const sandbox = {};
-  vm.createContext(sandbox);
-  const extractRoots = vm.runInContext(`(${extractRootsMatch[1]})`, sandbox, { timeout: 1000 });
-
-  // binaryTypes in upstream doesn't carry a "category" field (that's our
-  // own addition, derived from context) or Mac zipFileName strings in an
-  // easily-parseable form — those are inferred inline in fetchManifest's
-  // if/else. Rather than duplicate that inference here, we take live
-  // extractRoots (the part that actually drifts release to release) and
-  // keep our own static binaryTypes/blobDirs table, which changes far
-  // less often and isn't worth re-deriving from a regex.
-  return { extractRoots, binaryTypes: STATIC_BINARY_TYPES };
-}
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));

@@ -7,7 +7,7 @@
 //   import { downloadLive } from "roblox-rdd-downloader";
 //   await downloadLive({ binaryType: "WindowsStudio64", channel: "LIVE" });
 
-import vm from "node:vm";
+import path from "node:path";
 import {
   run,
   resolveVersion,
@@ -31,7 +31,42 @@ import {
   binaryTypes as STATIC_BINARY_TYPES,
 } from "./rdd-studio.static-tables.mjs";
 
-const RDD_SOURCE_URL = "https://raw.githubusercontent.com/latte-soft/rdd/master/src/js/rdd.js";
+export const RDD_SOURCE_URLS = [
+  "https://raw.githubusercontent.com/setup-rbxcdn/roblox-rdd-downloader/main/rdd-studio.static-tables.mjs",
+  "https://raw.githubusercontent.com/ActualMasterOogway/rdd/master/js/rdd.js",
+  "https://rdd.weao.gg/js/rdd.js",
+];
+
+function parseExtractRoots(src) {
+  const extractRootsMatch = src.match(/(?:const|let|var)\s+extractRoots\s*=\s*(\{[\s\S]*?\n\});/);
+  if (!extractRootsMatch) throw new Error("could not locate extractRoots object in source");
+
+  const jsonish = extractRootsMatch[1]
+    .replace(/\u00a0/g, " ")
+    .replace(/^\s*\/\/[^\n]*/gm, "")
+    .replace(/([,{]\s*)(player|studio)\s*:/g, '$1"$2":')
+    .replace(/,\s*([}\]])/g, "$1");
+  const extractRoots = JSON.parse(jsonish);
+  if (!extractRoots?.player || !extractRoots?.studio) {
+    throw new Error("live table missing player or studio category");
+  }
+  for (const map of [extractRoots.player, extractRoots.studio]) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) {
+      throw new Error("invalid extractRoots category map");
+    }
+    for (const root of Object.values(map)) {
+      if (
+        typeof root !== "string" ||
+        path.isAbsolute(root) ||
+        root.startsWith("\\") ||
+        root.split(/[\\/]/).includes("..")
+      ) {
+        throw new Error(`invalid extractRoot path: ${String(root)}`);
+      }
+    }
+  }
+  return extractRoots;
+}
 
 /** Fill in the same defaults parseArgs() applies for CLI use, for a plain options object. */
 function normalizeOptions(options = {}) {
@@ -100,7 +135,7 @@ export async function downloadLive(options = {}) {
   let usedLiveTable = false;
 
   try {
-    const live = await fetchLiveTables();
+    const live = await fetchLiveTables({ fetchImpl: options.fetchImpl });
     if (!live.extractRoots.player || !live.extractRoots.studio) {
       throw new Error("live table missing player or studio category");
     }
@@ -123,15 +158,15 @@ export async function downloadLive(options = {}) {
 }
 
 /** Fetch and parse the live extractRoots table from upstream rdd source. Exported for advanced use. */
-export async function fetchLiveTables() {
-  const src = await fetchText(RDD_SOURCE_URL);
-
-  const extractRootsMatch = src.match(/(?:const|let|var)\s+extractRoots\s*=\s*(\{[\s\S]*?\n\});/);
-  if (!extractRootsMatch) throw new Error("could not locate extractRoots object in upstream source");
-
-  const sandbox = {};
-  vm.createContext(sandbox);
-  const extractRoots = vm.runInContext(`(${extractRootsMatch[1]})`, sandbox, { timeout: 1000 });
+export async function fetchLiveTables({ fetchImpl = fetch, sourceUrls = RDD_SOURCE_URLS } = {}) {
+  let extractRoots;
+  await fetchText(sourceUrls, {
+    fetchImpl,
+    retries: sourceUrls.length,
+    verify: (src) => {
+      extractRoots = parseExtractRoots(src);
+    },
+  });
 
   return { extractRoots, binaryTypes: STATIC_BINARY_TYPES };
 }
