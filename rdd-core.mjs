@@ -31,6 +31,7 @@ export const CDN_HOSTS = [
   "https://setup-aws.rbxcdn.com",
   "https://setup-ak.rbxcdn.com",
 ];
+export const S3_FALLBACK_HOST = "https://s3.amazonaws.com/setup.roblox.com";
 export const HOST_PATH = CDN_HOSTS[0];
 export const CLIENTSETTINGS_HOSTS = [
   "https://clientsettingscdn.roblox.com",
@@ -69,6 +70,17 @@ function cdnUrlsFor(versionPath, suffix, hosts) {
   }
 }
 
+function cdnFallbackUrlsFor(versionPath, suffix, customHosts) {
+  if (Array.isArray(customHosts) && customHosts.length) return [];
+  try {
+    const parsed = new URL(`${versionPath}${suffix}`);
+    if (!CDN_HOSTS.includes(parsed.origin)) return [];
+    return [`${S3_FALLBACK_HOST}${parsed.pathname}${parsed.search}`];
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchWithRetry(
   urlOrUrls,
   {
@@ -76,6 +88,7 @@ export async function fetchWithRetry(
     timeoutMs = DEFAULT_BINARY_TIMEOUT_MS,
     retries = DEFAULT_RETRIES,
     startIndex = 0,
+    fallbackUrls = [],
     verify,
     fetchImpl = fetch,
   } = {},
@@ -83,9 +96,15 @@ export async function fetchWithRetry(
   const urls = Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls];
   if (!urls.length) throw new Error("No URLs provided");
   const attempts = Math.max(1, retries, urls.length);
+  const queue = Array.from(
+    { length: attempts },
+    (_, attempt) => urls[(startIndex + attempt) % urls.length],
+  );
+  if (Array.isArray(fallbackUrls) && fallbackUrls.length) {
+    queue.push(...fallbackUrls);
+  }
   let lastError;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const url = urls[(startIndex + attempt) % urls.length];
+  for (const url of queue) {
     try {
       const init = timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : undefined;
       const res = await fetchImpl(url, init);
@@ -312,12 +331,24 @@ export async function getPackageManifest(
   binaryTypeConfig,
   arch,
   version,
-  { hosts, fetchImpl = fetch, timeoutMs = DEFAULT_TEXT_TIMEOUT_MS, retries = DEFAULT_RETRIES } = {},
+  {
+    hosts,
+    customHosts = hosts,
+    fetchImpl = fetch,
+    timeoutMs = DEFAULT_TEXT_TIMEOUT_MS,
+    retries = DEFAULT_RETRIES,
+  } = {},
 ) {
   let text;
   const primaryUrls = cdnUrlsFor(versionPath, "rbxPkgManifest.txt", hosts);
+  const primaryFallbacks = cdnFallbackUrlsFor(versionPath, "rbxPkgManifest.txt", customHosts);
   try {
-    text = await fetchText(primaryUrls, { fetchImpl, timeoutMs, retries });
+    text = await fetchText(primaryUrls, {
+      fetchImpl,
+      timeoutMs,
+      retries,
+      fallbackUrls: primaryFallbacks,
+    });
   } catch (err) {
     // Same "just try channel/common" fallback rdd's browser code does.
     const hostBase = hosts?.length ? normalizeHosts(hosts)[0] : HOST_PATH;
@@ -332,7 +363,13 @@ export async function getPackageManifest(
       `  manifest fetch failed on requested channel (${err.message}), retrying on channel/common...`,
     );
     const fallbackUrls = cdnUrlsFor(fallback.versionPath, "rbxPkgManifest.txt", hosts);
-    text = await fetchText(fallbackUrls, { fetchImpl, timeoutMs, retries });
+    const s3Fallbacks = cdnFallbackUrlsFor(fallback.versionPath, "rbxPkgManifest.txt", customHosts);
+    text = await fetchText(fallbackUrls, {
+      fetchImpl,
+      timeoutMs,
+      retries,
+      fallbackUrls: s3Fallbacks,
+    });
     versionPath = fallback.versionPath;
   }
 
@@ -445,6 +482,7 @@ async function downloadAndExtractPackage(
     pkgIndex = 0,
     expectedMd5,
     hosts,
+    customHosts,
     retries = DEFAULT_RETRIES,
     timeoutMs = DEFAULT_BINARY_TIMEOUT_MS,
     fetchImpl = fetch,
@@ -454,10 +492,12 @@ async function downloadAndExtractPackage(
   } = {},
 ) {
   const urls = cdnUrlsFor(versionPath, pkgName, hosts);
+  const fallbackUrls = cdnFallbackUrlsFor(versionPath, pkgName, customHosts);
   const buf = await fetchBuffer(urls, {
     startIndex: pkgIndex,
     retries,
     timeoutMs,
+    fallbackUrls,
     fetchImpl,
     verify: expectedMd5 ? (data) => verifyMd5(data, expectedMd5, pkgName) : undefined,
   });
@@ -504,6 +544,7 @@ export async function downloadWindows({
     version,
     {
       hosts,
+      customHosts: args.hosts,
       fetchImpl,
       retries,
       timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
@@ -538,6 +579,7 @@ export async function downloadWindows({
               startIndex: idx,
               retries,
               timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+              fallbackUrls: cdnFallbackUrlsFor(versionPath, pkgName, args.hosts),
               fetchImpl,
               verify: expectedMd5 ? (data) => verifyMd5(data, expectedMd5, pkgName) : undefined,
             });
@@ -549,6 +591,7 @@ export async function downloadWindows({
             pkgIndex: idx,
             expectedMd5,
             hosts,
+            customHosts: args.hosts,
             retries,
             timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
             fetchImpl,
@@ -605,6 +648,7 @@ export async function downloadMac({ args, binaryTypeConfig, fetchImpl = fetch })
   const buf = await fetchBuffer(urls, {
     retries,
     timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+    fallbackUrls: cdnFallbackUrlsFor(versionPath, zipFileName, args.hosts),
     fetchImpl,
   });
 
@@ -697,6 +741,7 @@ export async function downloadWeb({ args, binaryTypeConfig, fetchImpl = fetch })
     indexRaw = await fetchBuffer(cdnUrlsFor(base, "/WebClient.fsindex.txt", hosts), {
       retries,
       timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
+      fallbackUrls: cdnFallbackUrlsFor(base, "/WebClient.fsindex.txt", args.hosts),
       fetchImpl,
     });
     metadata = parseFsIndex(indexRaw);
@@ -708,6 +753,7 @@ export async function downloadWeb({ args, binaryTypeConfig, fetchImpl = fetch })
     const metadataText = await fetchText(cdnUrlsFor(base, "/WebClient.metadata.json", hosts), {
       retries,
       timeoutMs: args.manifestTimeoutMs || DEFAULT_TEXT_TIMEOUT_MS,
+      fallbackUrls: cdnFallbackUrlsFor(base, "/WebClient.metadata.json", args.hosts),
       fetchImpl,
     });
     indexRaw = metadataText;
@@ -739,6 +785,7 @@ export async function downloadWeb({ args, binaryTypeConfig, fetchImpl = fetch })
           startIndex: idx,
           retries,
           timeoutMs: args.timeoutMs || DEFAULT_BINARY_TIMEOUT_MS,
+          fallbackUrls: cdnFallbackUrlsFor(base, rel, args.hosts),
           fetchImpl,
         });
         await mkdir(path.dirname(destPath), { recursive: true });

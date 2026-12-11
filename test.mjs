@@ -8,6 +8,7 @@ import path from "node:path";
 import JSZip from "jszip";
 import {
   CDN_HOSTS,
+  S3_FALLBACK_HOST,
   CLIENTSETTINGS_HOST,
   CLIENTSETTINGS_HOSTS,
   HOST_PATH,
@@ -204,4 +205,43 @@ test("JSZip fallback rejects zip-slip traversal paths", async (t) => {
       }),
     /outside target dir/,
   );
+});
+
+test("S3_FALLBACK_HOST is not in CDN_HOSTS and is used only after all default CDN hosts fail", async (t) => {
+  assert.ok(!CDN_HOSTS.includes(S3_FALLBACK_HOST));
+  assert.equal(S3_FALLBACK_HOST, "https://s3.amazonaws.com/setup.roblox.com");
+
+  const out = await mkdtemp(path.join(tmpdir(), "rdd-s3-"));
+  t.after(() => rm(out, { recursive: true, force: true }));
+
+  const appZip = await makeZipBuffer({ "RobloxPlayerBeta.exe": "s3-exe" });
+  const manifest = `v0\nRobloxApp.zip\n${md5(appZip)}\n${appZip.length}\n10\n`;
+  const hits = [];
+
+  const fetchImpl = async (url) => {
+    hits.push(url);
+    if (url.startsWith(S3_FALLBACK_HOST)) {
+      if (url.endsWith("rbxPkgManifest.txt")) return new Response(manifest, { status: 200 });
+      return new Response(appZip, { status: 200 });
+    }
+    if (url.endsWith("rbxPkgManifest.txt")) return new Response(manifest, { status: 200 });
+    return new Response("cdn down", { status: 503 });
+  };
+
+  await download({
+    binaryType: "WindowsPlayer",
+    version: "version-s3test",
+    out,
+    quiet: true,
+    fetchImpl,
+  });
+
+  const pkgHits = hits.filter((u) => u.endsWith("RobloxApp.zip"));
+  assert.deepEqual(pkgHits, [
+    "https://setup.rbxcdn.com/version-s3test-RobloxApp.zip",
+    "https://setup-aws.rbxcdn.com/version-s3test-RobloxApp.zip",
+    "https://setup-ak.rbxcdn.com/version-s3test-RobloxApp.zip",
+    "https://s3.amazonaws.com/setup.roblox.com/version-s3test-RobloxApp.zip",
+  ]);
+  assert.equal(await readFile(path.join(out, "RobloxPlayerBeta.exe"), "utf8"), "s3-exe");
 });
