@@ -449,14 +449,14 @@ async function extractPackageBuffer(
     } finally {
       await rm(zipPath, { force: true }).catch(() => {});
     }
-    return;
+    return "custom extractor";
   }
   if (useTar && TAR_EXE && existsSync(TAR_EXE)) {
     const zipPath = path.join(tmpDir, `${Date.now()}-${Math.random().toString(16).slice(2)}-${pkgName}`);
     await writeFile(zipPath, buf);
     try {
       await execFileAsync(TAR_EXE, ["-xf", zipPath, "-C", destRoot]);
-      return;
+      return "tar.exe";
     } catch {
       // Fall back to JSZip if bsdtar fails on an archive.
     } finally {
@@ -464,6 +464,7 @@ async function extractPackageBuffer(
     }
   }
   await extractWithJsZip(buf, destRoot);
+  return "JSZip";
 }
 
 function verifyMd5(buf, expectedMd5, pkgName) {
@@ -503,7 +504,7 @@ async function downloadAndExtractPackage(
     verify: expectedMd5 ? (data) => verifyMd5(data, expectedMd5, pkgName) : undefined,
   });
   const destRoot = path.join(outDir, extractRoot);
-  await extractPackageBuffer(buf, pkgName, destRoot, { tmpDir, useTar, extractZip });
+  return extractPackageBuffer(buf, pkgName, destRoot, { tmpDir, useTar, extractZip });
 }
 
 export async function downloadWindows({
@@ -587,8 +588,7 @@ export async function downloadWindows({
             await writeFile(path.join(outDir, pkgName), buf);
             continue;
           }
-          log(`  -> ${pkgName}  (into ${extractRoot || "."})`);
-          await downloadAndExtractPackage(versionPath, pkgName, extractRoot, outDir, {
+          const extractor = await downloadAndExtractPackage(versionPath, pkgName, extractRoot, outDir, {
             pkgIndex: idx,
             expectedMd5,
             hosts,
@@ -600,6 +600,7 @@ export async function downloadWindows({
             useTar,
             extractZip,
           });
+          log(`  -> ${pkgName}  (extracted into ${extractRoot || "."} with ${extractor})`);
         }
       }),
     );
